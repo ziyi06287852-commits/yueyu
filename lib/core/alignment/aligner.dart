@@ -1,13 +1,87 @@
 import '../models/document.dart';
+import 'embedding_scorer.dart';
 import 'language.dart';
 import 'manual.dart';
 import 'match_dp.dart';
 import 'models.dart';
+import 'paragraph_recognizer.dart';
 import 'scoring.dart';
+import 'similarity.dart';
 import 'text_features.dart';
 import 'title_features.dart';
+import 'two_pass_dp.dart';
 
+/// 本地多对多对齐。测试与无 Key 场景走这条同步路径。
 AlignmentOutcome alignDocuments(AlignmentRequest request) {
+  return _alignDocuments(
+    request: request,
+    similarityForScope: null,
+    backendId: 'local',
+    embeddingFallback: false,
+    fallbackMessage: null,
+  );
+}
+
+/// 可选 Embedding 对齐：Key 为空、离线或请求失败时自动退回本地特征打分。
+Future<AlignmentOutcome> alignDocumentsAsync(
+  AlignmentRequest request, {
+  AlignmentRuntime runtime = const AlignmentRuntime(),
+}) async {
+  final failure = _validateRequest(request);
+  if (failure != null) return AlignmentOutcome.failure(failure);
+
+  final embedding = runtime.embedding;
+  if (embedding == null || !embedding.hasApiKey) {
+    return alignDocuments(request);
+  }
+
+  final sourceIndex = _indexDocument(request.source);
+  final targetIndex = _indexDocument(request.target);
+  final sourceTexts = [
+    for (final chapter in sourceIndex.recognizedByChapter.values)
+      for (final paragraph in chapter.paragraphs)
+        if (extractParagraphFeatures(paragraph.text).units > 0) paragraph.text,
+  ];
+  final targetTexts = [
+    for (final chapter in targetIndex.recognizedByChapter.values)
+      for (final paragraph in chapter.paragraphs)
+        if (extractParagraphFeatures(paragraph.text).units > 0) paragraph.text,
+  ];
+
+  final prepared = await prepareEmbeddingScorer(
+    config: embedding,
+    sourceTexts: sourceTexts,
+    targetTexts: targetTexts,
+    maxAlign: runtime.options.maxAlign,
+    cache: runtime.cache,
+    client: runtime.client,
+  );
+  if (!prepared.isSuccess) {
+    return _alignDocuments(
+      request: request,
+      similarityForScope: null,
+      backendId: 'local',
+      embeddingFallback: true,
+      fallbackMessage: '语义向量不可用，已改用本地多对多对齐',
+    );
+  }
+
+  return _alignDocuments(
+    request: request,
+    similarityForScope: prepared.scorer,
+    backendId: 'embedding',
+    embeddingFallback: false,
+    fallbackMessage: null,
+  );
+}
+
+AlignmentOutcome _alignDocuments({
+  required AlignmentRequest request,
+  required SpanSimilarity? similarityForScope,
+  required String backendId,
+  required bool embeddingFallback,
+  required String? fallbackMessage,
+}) {
   final failure = _validateRequest(request);
   if (failure != null) return AlignmentOutcome.failure(failure);
 
@@ -29,10 +103,14 @@ AlignmentOutcome alignDocuments(AlignmentRequest request) {
         sourceIndex: sourceIndex,
         targetIndex: targetIndex,
         sourceIsEnglish: sourceIsEnglish,
+        similarityOverride: similarityForScope,
       ),
   ];
 
   final warnings = <String>{...chapterPlan.warnings};
+  if (embeddingFallback) {
+    warnings.add('EMBEDDING_FALLBACK');
+  }
   scopes = _applyManualLayouts(
     scopes: scopes,
     manuals: request.manualLayouts,
@@ -53,13 +131,16 @@ AlignmentOutcome alignDocuments(AlignmentRequest request) {
   return AlignmentOutcome.success(
     AlignmentResult(
       schemaVersion: 1,
-      algorithmVersion: 'align-v1',
+      algorithmVersion: 'm2m-v1',
       status: status,
       chapterPairs: chapterPlan.chapterPairs,
       scopes: scopes,
       ignoredSourceParagraphIds: sourceIndex.ignoredIds,
       ignoredTargetParagraphIds: targetIndex.ignoredIds,
       warnings: sortedWarnings,
+      similarityBackend: backendId,
+      embeddingFallback: embeddingFallback,
+      fallbackMessage: fallbackMessage,
     ),
   );
 }
@@ -110,39 +191,48 @@ class _DocumentIndex {
   _DocumentIndex({
     required this.chapters,
     required this.chapterProfiles,
-    required this.paragraphsById,
+    required this.recognizedByChapter,
+    required this.recognizedById,
     required this.alignableByChapter,
     required this.ignoredIds,
   });
 
   final List<Chapter> chapters;
   final List<ChapterProfile> chapterProfiles;
-  final Map<String, ParagraphProfile> paragraphsById;
-  final Map<String, List<ParagraphProfile>> alignableByChapter;
+  final Map<String, RecognizedChapter> recognizedByChapter;
+  final Map<String, RecognizedParagraph> recognizedById;
+  final Map<String, List<RecognizedParagraph>> alignableByChapter;
   final List<String> ignoredIds;
 }
 
 _DocumentIndex _indexDocument(BookDocument document) {
   final profiles = <ChapterProfile>[];
-  final paragraphsById = <String, ParagraphProfile>{};
-  final alignableByChapter = <String, List<ParagraphProfile>>{};
+  final recognizedByChapter = <String, RecognizedChapter>{};
+  final recognizedById = <String, RecognizedParagraph>{};
+  final alignableByChapter = <String, List<RecognizedParagraph>>{};
   final ignored = <String>[];
 
   for (final chapter in document.chapters) {
     var bodyUnits = 0;
-    final alignable = <ParagraphProfile>[];
     for (final paragraph in chapter.paragraphs) {
-      final features = extractParagraphFeatures(paragraph.text);
-      final profile = ParagraphProfile(
-        paragraph: paragraph,
-        features: features,
-      );
-      paragraphsById[paragraph.id] = profile;
-      bodyUnits += features.units;
-      if (features.units == 0) {
-        ignored.add(paragraph.id);
+      bodyUnits += extractParagraphFeatures(paragraph.text).units;
+    }
+
+    final recognized = recognizeChapterParagraphs(chapter);
+    recognizedByChapter[chapter.id] = recognized;
+    final alignable = <RecognizedParagraph>[];
+    for (final paragraph in recognized.paragraphs) {
+      recognizedById[paragraph.id] = paragraph;
+      final units = extractParagraphFeatures(paragraph.text).units;
+      if (units == 0) {
+        ignored.addAll(paragraph.sourceParagraphIds);
       } else {
-        alignable.add(profile);
+        alignable.add(paragraph);
+      }
+    }
+    for (final paragraph in chapter.paragraphs) {
+      if (paragraph.isEmpty && !paragraph.isImage) {
+        ignored.add(paragraph.id);
       }
     }
     alignableByChapter[chapter.id] = alignable;
@@ -159,7 +249,8 @@ _DocumentIndex _indexDocument(BookDocument document) {
   return _DocumentIndex(
     chapters: document.chapters,
     chapterProfiles: profiles,
-    paragraphsById: paragraphsById,
+    recognizedByChapter: recognizedByChapter,
+    recognizedById: recognizedById,
     alignableByChapter: alignableByChapter,
     ignoredIds: ignored,
   );
@@ -412,7 +503,6 @@ int _chapterScore(
   final chinese = sourceIsEnglish ? target : source;
   if (ignoreConflict &&
       ordinalConflict(english.title.ordinal, chinese.title.ordinal)) {
-    // 顺序退化仍记录实际证据分；冲突时候选已被排除，这里按无 ordinal 加分重算。
     return chapterEvidenceScore(
       english: ChapterProfile(
         chapter: english.chapter,
@@ -446,31 +536,33 @@ ScopeResult _alignScope({
   required _DocumentIndex sourceIndex,
   required _DocumentIndex targetIndex,
   required bool sourceIsEnglish,
+  required SpanSimilarity? similarityOverride,
 }) {
-  final sourceParagraphs = <ParagraphProfile>[
+  final sourceParagraphs = <RecognizedParagraph>[
     for (final chapterId in draft.sourceChapterIds)
       ...sourceIndex.alignableByChapter[chapterId] ??
-          const <ParagraphProfile>[],
+          const <RecognizedParagraph>[],
   ];
-  final targetParagraphs = <ParagraphProfile>[
+  final targetParagraphs = <RecognizedParagraph>[
     for (final chapterId in draft.targetChapterIds)
       ...targetIndex.alignableByChapter[chapterId] ??
-          const <ParagraphProfile>[],
+          const <RecognizedParagraph>[],
   ];
 
   final List<AlignmentBlock> blocks;
   if (draft.mode == 'side_only') {
     blocks = [
       for (final paragraph in sourceParagraphs)
-        _sourceOnly(paragraph.paragraph.id),
+        _sourceOnlyIds(paragraph.sourceParagraphIds),
       for (final paragraph in targetParagraphs)
-        _targetOnly(paragraph.paragraph.id),
+        _targetOnlyIds(paragraph.sourceParagraphIds),
     ];
   } else {
     blocks = _alignParagraphs(
       sourceParagraphs: sourceParagraphs,
       targetParagraphs: targetParagraphs,
       sourceIsEnglish: sourceIsEnglish,
+      similarityOverride: similarityOverride,
     );
   }
 
@@ -483,197 +575,84 @@ ScopeResult _alignScope({
 }
 
 List<AlignmentBlock> _alignParagraphs({
-  required List<ParagraphProfile> sourceParagraphs,
-  required List<ParagraphProfile> targetParagraphs,
+  required List<RecognizedParagraph> sourceParagraphs,
+  required List<RecognizedParagraph> targetParagraphs,
   required bool sourceIsEnglish,
+  required SpanSimilarity? similarityOverride,
 }) {
-  final scores = _paragraphScoreTable(
-    sourceParagraphs,
-    targetParagraphs,
-    sourceIsEnglish,
+  final sourceTexts = [for (final item in sourceParagraphs) item.text];
+  final targetTexts = [for (final item in targetParagraphs) item.text];
+  final englishTexts = sourceIsEnglish ? sourceTexts : targetTexts;
+  final chineseTexts = sourceIsEnglish ? targetTexts : sourceTexts;
+  final unitRatio = calibrateLengthRatio(
+    englishTexts: englishTexts,
+    chineseTexts: chineseTexts,
   );
-  final primary = matchDp(
-    sourceCount: sourceParagraphs.length,
-    targetCount: targetParagraphs.length,
-    pairAllowed: (i, j) => scores[i][j] >= 64,
-    gain: (i, j) => scores[i][j] - 63,
+  final utf8Ratio = _medianUtf8Ratio(sourceTexts, targetTexts);
+  final similarity =
+      similarityOverride ??
+      DirectedLocalScorer(
+        inner: LocalFeatureScorer(lengthRatio: unitRatio),
+        sourceIsEnglish: sourceIsEnglish,
+      );
+
+  final beads = alignTwoPassManyToMany(
+    sourceTexts: sourceTexts,
+    targetTexts: targetTexts,
+    similarity: similarity,
+    lengthRatio: utf8Ratio,
   );
 
-  final blocks = <AlignmentBlock>[];
-  var sourceCursor = 0;
-  var targetCursor = 0;
-  for (final match in primary) {
-    blocks.addAll(
-      _alignParagraphGap(
+  return [
+    for (final bead in beads)
+      _blockFromBead(
+        bead: bead,
         sourceParagraphs: sourceParagraphs,
         targetParagraphs: targetParagraphs,
-        sourceStart: sourceCursor,
-        sourceEnd: match.sourceIndex,
-        targetStart: targetCursor,
-        targetEnd: match.targetIndex,
-        scores: scores,
-        sourceIsEnglish: sourceIsEnglish,
       ),
-    );
-    blocks.add(
-      _pairedBlock(
-        sourceId: sourceParagraphs[match.sourceIndex].paragraph.id,
-        targetId: targetParagraphs[match.targetIndex].paragraph.id,
-        origin: 'auto',
-        score: scores[match.sourceIndex][match.targetIndex],
-        confidence: paragraphAutoConfidence(
-          scores[match.sourceIndex][match.targetIndex],
-        ),
-      ),
-    );
-    sourceCursor = match.sourceIndex + 1;
-    targetCursor = match.targetIndex + 1;
-  }
-  blocks.addAll(
-    _alignParagraphGap(
-      sourceParagraphs: sourceParagraphs,
-      targetParagraphs: targetParagraphs,
-      sourceStart: sourceCursor,
-      sourceEnd: sourceParagraphs.length,
-      targetStart: targetCursor,
-      targetEnd: targetParagraphs.length,
-      scores: scores,
-      sourceIsEnglish: sourceIsEnglish,
-    ),
-  );
-  return blocks;
-}
-
-List<AlignmentBlock> _alignParagraphGap({
-  required List<ParagraphProfile> sourceParagraphs,
-  required List<ParagraphProfile> targetParagraphs,
-  required int sourceStart,
-  required int sourceEnd,
-  required int targetStart,
-  required int targetEnd,
-  required List<List<int>> scores,
-  required bool sourceIsEnglish,
-}) {
-  final sourceGap = sourceParagraphs.sublist(sourceStart, sourceEnd);
-  final targetGap = targetParagraphs.sublist(targetStart, targetEnd);
-  if (sourceGap.isEmpty && targetGap.isEmpty) return const [];
-  if (sourceGap.isEmpty) {
-    return [
-      for (final paragraph in targetGap) _targetOnly(paragraph.paragraph.id),
-    ];
-  }
-  if (targetGap.isEmpty) {
-    return [
-      for (final paragraph in sourceGap) _sourceOnly(paragraph.paragraph.id),
-    ];
-  }
-
-  final relaxed = matchDp(
-    sourceCount: sourceGap.length,
-    targetCount: targetGap.length,
-    pairAllowed: (i, j) => scores[sourceStart + i][targetStart + j] >= 50,
-    gain: (i, j) => scores[sourceStart + i][targetStart + j] - 49,
-  );
-
-  final blocks = <AlignmentBlock>[];
-  var sourceCursor = 0;
-  var targetCursor = 0;
-  for (final match in relaxed) {
-    blocks.addAll(
-      _flushEqualOrUnpaired(
-        sourceGap: sourceGap,
-        targetGap: targetGap,
-        sourceStart: sourceCursor,
-        sourceEnd: match.sourceIndex,
-        targetStart: targetCursor,
-        targetEnd: match.targetIndex,
-        scores: scores,
-        sourceOffset: sourceStart,
-        targetOffset: targetStart,
-      ),
-    );
-    blocks.add(
-      _pairedBlock(
-        sourceId: sourceGap[match.sourceIndex].paragraph.id,
-        targetId: targetGap[match.targetIndex].paragraph.id,
-        origin: 'fallback_relaxed',
-        score:
-            scores[sourceStart + match.sourceIndex][targetStart +
-                match.targetIndex],
-        confidence: 'low',
-      ),
-    );
-    sourceCursor = match.sourceIndex + 1;
-    targetCursor = match.targetIndex + 1;
-  }
-  blocks.addAll(
-    _flushEqualOrUnpaired(
-      sourceGap: sourceGap,
-      targetGap: targetGap,
-      sourceStart: sourceCursor,
-      sourceEnd: sourceGap.length,
-      targetStart: targetCursor,
-      targetEnd: targetGap.length,
-      scores: scores,
-      sourceOffset: sourceStart,
-      targetOffset: targetStart,
-    ),
-  );
-  return blocks;
-}
-
-List<AlignmentBlock> _flushEqualOrUnpaired({
-  required List<ParagraphProfile> sourceGap,
-  required List<ParagraphProfile> targetGap,
-  required int sourceStart,
-  required int sourceEnd,
-  required int targetStart,
-  required int targetEnd,
-  required List<List<int>> scores,
-  required int sourceOffset,
-  required int targetOffset,
-}) {
-  final sourceLeft = sourceGap.sublist(sourceStart, sourceEnd);
-  final targetLeft = targetGap.sublist(targetStart, targetEnd);
-  if (sourceLeft.isEmpty && targetLeft.isEmpty) return const [];
-  if (sourceLeft.isNotEmpty &&
-      targetLeft.isNotEmpty &&
-      sourceLeft.length == targetLeft.length) {
-    return [
-      for (var k = 0; k < sourceLeft.length; k++)
-        _pairedBlock(
-          sourceId: sourceLeft[k].paragraph.id,
-          targetId: targetLeft[k].paragraph.id,
-          origin: 'fallback_order',
-          score:
-              scores[sourceOffset + sourceStart + k][targetOffset +
-                  targetStart +
-                  k],
-          confidence: 'low',
-        ),
-    ];
-  }
-  return [
-    for (final paragraph in sourceLeft) _sourceOnly(paragraph.paragraph.id),
-    for (final paragraph in targetLeft) _targetOnly(paragraph.paragraph.id),
   ];
 }
 
-List<List<int>> _paragraphScoreTable(
-  List<ParagraphProfile> sourceParagraphs,
-  List<ParagraphProfile> targetParagraphs,
-  bool sourceIsEnglish,
-) {
-  return [
-    for (final source in sourceParagraphs)
-      [
-        for (final target in targetParagraphs)
-          paragraphScore(
-            english: sourceIsEnglish ? source.features : target.features,
-            chinese: sourceIsEnglish ? target.features : source.features,
-          ),
-      ],
+AlignmentBlock _blockFromBead({
+  required AlignmentBead bead,
+  required List<RecognizedParagraph> sourceParagraphs,
+  required List<RecognizedParagraph> targetParagraphs,
+}) {
+  final sourceIds = <String>[
+    for (var i = 0; i < bead.sourceCount; i++)
+      ...sourceParagraphs[bead.sourceStart + i].sourceParagraphIds,
   ];
+  final targetIds = <String>[
+    for (var i = 0; i < bead.targetCount; i++)
+      ...targetParagraphs[bead.targetStart + i].sourceParagraphIds,
+  ];
+  if (sourceIds.isEmpty) return _targetOnlyIds(targetIds);
+  if (targetIds.isEmpty) return _sourceOnlyIds(sourceIds);
+  final score = (bead.score * 100).round().clamp(0, 100);
+  return AlignmentBlock(
+    sourceParagraphIds: sourceIds,
+    targetParagraphIds: targetIds,
+    kind: blockKind(sourceIds, targetIds),
+    origin: 'auto',
+    score: score,
+    confidence: paragraphAutoConfidence(score),
+  );
+}
+
+double _medianUtf8Ratio(List<String> sourceTexts, List<String> targetTexts) {
+  final sourceLens = [
+    for (final text in sourceTexts)
+      if (utf8Length(text) > 0) utf8Length(text),
+  ]..sort();
+  final targetLens = [
+    for (final text in targetTexts)
+      if (utf8Length(text) > 0) utf8Length(text),
+  ]..sort();
+  if (sourceLens.isEmpty || targetLens.isEmpty) return 1;
+  final sourceMedian = sourceLens[sourceLens.length ~/ 2];
+  final targetMedian = targetLens[targetLens.length ~/ 2];
+  if (targetMedian <= 0) return 1;
+  return sourceMedian / targetMedian;
 }
 
 List<ScopeResult> _applyManualLayouts({
@@ -735,20 +714,15 @@ List<String> _scopeParagraphIds(List<String> chapterIds, _DocumentIndex index) {
   return [
     for (final chapterId in chapterIds)
       for (final paragraph
-          in index.alignableByChapter[chapterId] ?? const <ParagraphProfile>[])
-        paragraph.paragraph.id,
+          in index.alignableByChapter[chapterId] ??
+              const <RecognizedParagraph>[])
+        ...paragraph.sourceParagraphIds,
   ];
 }
 
 void _collectParagraphWarnings(List<ScopeResult> scopes, Set<String> warnings) {
   for (final scope in scopes) {
     for (final block in scope.blocks) {
-      if (block.origin == 'fallback_relaxed') {
-        warnings.add('PARAGRAPH_RELAXED_FALLBACK');
-      }
-      if (block.origin == 'fallback_order') {
-        warnings.add('PARAGRAPH_ORDER_FALLBACK');
-      }
       if (block.isUnpaired) {
         warnings.add('UNPAIRED_PARAGRAPHS');
       }
@@ -779,26 +753,9 @@ String _statusOf(List<ScopeResult> scopes) {
   return 'partial';
 }
 
-AlignmentBlock _pairedBlock({
-  required String sourceId,
-  required String targetId,
-  required String origin,
-  required int score,
-  required String confidence,
-}) {
+AlignmentBlock _sourceOnlyIds(List<String> ids) {
   return AlignmentBlock(
-    sourceParagraphIds: [sourceId],
-    targetParagraphIds: [targetId],
-    kind: 'one_to_one',
-    origin: origin,
-    score: score,
-    confidence: confidence,
-  );
-}
-
-AlignmentBlock _sourceOnly(String id) {
-  return AlignmentBlock(
-    sourceParagraphIds: [id],
+    sourceParagraphIds: List<String>.unmodifiable(ids),
     targetParagraphIds: const [],
     kind: 'source_only',
     origin: 'auto',
@@ -807,10 +764,10 @@ AlignmentBlock _sourceOnly(String id) {
   );
 }
 
-AlignmentBlock _targetOnly(String id) {
+AlignmentBlock _targetOnlyIds(List<String> ids) {
   return AlignmentBlock(
     sourceParagraphIds: const [],
-    targetParagraphIds: [id],
+    targetParagraphIds: List<String>.unmodifiable(ids),
     kind: 'target_only',
     origin: 'auto',
     score: null,
@@ -818,11 +775,38 @@ AlignmentBlock _targetOnly(String id) {
   );
 }
 
-/// 供手动拆分/合并使用：取出某作用域当前可对齐段落序列。
+/// 供手动拆分/合并使用：取出某作用域当前可对齐的原始段落序列。
 List<String> scopeAlignableIds({
   required BookDocument document,
   required List<String> chapterIds,
 }) {
   final index = _indexDocument(document);
   return _scopeParagraphIds(chapterIds, index);
+}
+
+class DirectedLocalScorer implements SpanSimilarity {
+  const DirectedLocalScorer({
+    required this.inner,
+    required this.sourceIsEnglish,
+  });
+
+  final LocalFeatureScorer inner;
+  final bool sourceIsEnglish;
+
+  @override
+  String get backendId => inner.backendId;
+
+  @override
+  double score(String sourceSpan, String targetSpan) {
+    if (sourceIsEnglish) {
+      return inner.scoreDirected(
+        englishSpan: sourceSpan,
+        chineseSpan: targetSpan,
+      );
+    }
+    return inner.scoreDirected(
+      englishSpan: targetSpan,
+      chineseSpan: sourceSpan,
+    );
+  }
 }

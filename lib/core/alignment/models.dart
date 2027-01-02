@@ -1,6 +1,10 @@
 import '../models/document.dart';
 
-/// align-v1 请求。语言使用 `en` / `zh` 前缀；算法不改写输入文档。
+import 'embedding_cache.dart';
+import 'embedding_client.dart';
+import 'two_pass_dp.dart';
+
+/// 多对多对齐请求。语言使用 `en` / `zh` 前缀；算法不改写输入文档。
 class AlignmentRequest {
   const AlignmentRequest({
     required this.source,
@@ -58,6 +62,9 @@ class AlignmentResult {
     required this.ignoredSourceParagraphIds,
     required this.ignoredTargetParagraphIds,
     required this.warnings,
+    this.similarityBackend = 'local',
+    this.embeddingFallback = false,
+    this.fallbackMessage,
   });
 
   final int schemaVersion;
@@ -68,6 +75,9 @@ class AlignmentResult {
   final List<String> ignoredSourceParagraphIds;
   final List<String> ignoredTargetParagraphIds;
   final List<String> warnings;
+  final String similarityBackend;
+  final bool embeddingFallback;
+  final String? fallbackMessage;
 
   Map<String, Object?> toJson() => {
     'schemaVersion': schemaVersion,
@@ -78,7 +88,25 @@ class AlignmentResult {
     'ignoredSourceParagraphIds': ignoredSourceParagraphIds,
     'ignoredTargetParagraphIds': ignoredTargetParagraphIds,
     'warnings': warnings,
+    'similarityBackend': similarityBackend,
+    'embeddingFallback': embeddingFallback,
+    'fallbackMessage': fallbackMessage,
   };
+}
+
+/// 运行时可选依赖：Embedding 配置、缓存与可注入客户端。不含可序列化密钥副本。
+class AlignmentRuntime {
+  const AlignmentRuntime({
+    this.embedding,
+    this.cache,
+    this.client,
+    this.options = const TwoPassDpOptions(),
+  });
+
+  final EmbeddingApiConfig? embedding;
+  final EmbeddingCache? cache;
+  final OpenAiCompatibleEmbeddingClient? client;
+  final TwoPassDpOptions options;
 }
 
 class ChapterPair {
