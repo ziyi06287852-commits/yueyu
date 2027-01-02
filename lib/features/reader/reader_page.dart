@@ -14,8 +14,7 @@ import 'chapter_pairing.dart';
 ///
 /// * 只有一本书时按单栏阅读；
 /// * 选了一本译文后进入对照：宽屏左右分栏、手机上下排列；
-/// * 章节和段落顺序暂由 [pairChapterParagraphs] 临时配对，真正的对齐算法
-///   接入后只需替换这一处。
+/// * 双语对照由 align-v1 对齐；对不上的段落标成「未配对」，不按顺序硬配。
 class ReaderPage extends StatefulWidget {
   const ReaderPage({
     super.key,
@@ -40,6 +39,7 @@ class _ReaderPageState extends State<ReaderPage> {
 
   BookDocument? _document;
   BookDocument? _translation;
+  BilingualReading? _bilingual;
   bool _loading = true;
   String? _error;
   int _chapterIndex = 0;
@@ -74,9 +74,16 @@ class _ReaderPageState extends State<ReaderPage> {
         throw BookParseException('这本书没有可读的正文。');
       }
       BookDocument? translation;
+      BilingualReading? bilingual;
       final translationBook = widget.translationBook;
       if (translationBook != null) {
         translation = await widget.service.loadDocument(translationBook);
+        bilingual = alignBilingualDocuments(
+          source: document,
+          target: translation,
+          sourceLanguageHint: document.language ?? widget.book.language,
+          targetLanguageHint: translation.language ?? translationBook.language,
+        );
       }
       final progress = await widget.store.loadProgress(widget.book.id);
       await widget.service.markOpened(widget.book.id);
@@ -89,6 +96,7 @@ class _ReaderPageState extends State<ReaderPage> {
       setState(() {
         _document = document;
         _translation = translation;
+        _bilingual = bilingual;
         _chapterIndex = chapterIndex;
         _savedOffset = (progress?.chapterScrollOffset ?? 0)
             .clamp(0.0, 1.0)
@@ -188,14 +196,18 @@ class _ReaderPageState extends State<ReaderPage> {
     });
   }
 
-  Chapter? _translationChapterFor(int index) {
+  String? _translationTitleFor(int index) {
+    final bilingual = _bilingual;
+    if (bilingual != null) {
+      return bilingual.targetTitleForSourceChapter(index);
+    }
     final translation = _translation;
     if (translation == null ||
         index < 0 ||
         index >= translation.chapters.length) {
       return null;
     }
-    return translation.chapters[index];
+    return translation.chapters[index].title;
   }
 
   void _showChapters(BookDocument document) {
@@ -301,10 +313,21 @@ class _ReaderPageState extends State<ReaderPage> {
     }
 
     final sourceChapter = document.chapters[_chapterIndex];
-    final targetChapter = _translationChapterFor(_chapterIndex);
-    final pairs = pairChapterParagraphs(sourceChapter, targetChapter);
+    final targetTitle = _translationTitleFor(_chapterIndex);
+    final bilingual = _bilingual;
+    final pairs = bilingual == null
+        ? [
+            for (final paragraph in sourceChapter.paragraphs)
+              PairedParagraph(
+                source: paragraph.text,
+                sourceParagraphs: [paragraph],
+              ),
+          ]
+        : bilingual.pairsForSourceChapter(_chapterIndex);
     final settings = AppSettingsScope.of(context).settings;
     final paired = widget.translationBook != null;
+    final unpairedCount =
+        bilingual?.unpairedCountForSourceChapter(_chapterIndex) ?? 0;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -329,7 +352,14 @@ class _ReaderPageState extends State<ReaderPage> {
                   children: [
                     Expanded(child: Text('原文', style: labelStyle)),
                     const SizedBox(width: 20),
-                    Expanded(child: Text('译文（按顺序临时配对）', style: labelStyle)),
+                    Expanded(
+                      child: Text(
+                        unpairedCount > 0
+                            ? '译文（align-v1 对齐 · $unpairedCount 处未配对）'
+                            : '译文（align-v1 对齐）',
+                        style: labelStyle,
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -338,7 +368,12 @@ class _ReaderPageState extends State<ReaderPage> {
                 padding: const EdgeInsets.fromLTRB(20, 6, 20, 0),
                 child: Align(
                   alignment: Alignment.centerLeft,
-                  child: Text('对照：按章节与段落顺序临时配对', style: labelStyle),
+                  child: Text(
+                    unpairedCount > 0
+                        ? '对照：align-v1 对齐 · 本章有 $unpairedCount 处未配对'
+                        : '对照：align-v1 对齐',
+                    style: labelStyle,
+                  ),
                 ),
               ),
             Expanded(
@@ -351,7 +386,7 @@ class _ReaderPageState extends State<ReaderPage> {
                     return _buildChapterHeading(
                       context,
                       sourceChapter,
-                      targetChapter,
+                      targetTitle,
                       wide: wide,
                       paired: paired,
                     );
@@ -362,9 +397,6 @@ class _ReaderPageState extends State<ReaderPage> {
                     child: _buildPair(
                       context,
                       pair,
-                      sourceChapter: sourceChapter,
-                      targetChapter: targetChapter,
-                      pairIndex: index - 1,
                       wide: wide,
                       paired: paired,
                       textStyle: textStyle,
@@ -382,7 +414,7 @@ class _ReaderPageState extends State<ReaderPage> {
   Widget _buildChapterHeading(
     BuildContext context,
     Chapter source,
-    Chapter? target, {
+    String? targetTitle, {
     required bool wide,
     required bool paired,
   }) {
@@ -399,7 +431,7 @@ class _ReaderPageState extends State<ReaderPage> {
           children: [
             Expanded(child: Text(source.title, style: titleStyle)),
             const SizedBox(width: 20),
-            Expanded(child: Text(target?.title ?? '（译文缺失）', style: titleStyle)),
+            Expanded(child: Text(targetTitle ?? '（译文缺失）', style: titleStyle)),
           ],
         ),
       );
@@ -413,7 +445,7 @@ class _ReaderPageState extends State<ReaderPage> {
           if (paired) ...[
             const SizedBox(height: 4),
             Text(
-              target?.title ?? '（译文缺失）',
+              targetTitle ?? '（译文缺失）',
               style: theme.textTheme.titleMedium?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
               ),
@@ -427,53 +459,66 @@ class _ReaderPageState extends State<ReaderPage> {
   Widget _buildPair(
     BuildContext context,
     PairedParagraph pair, {
-    required Chapter sourceChapter,
-    required Chapter? targetChapter,
-    required int pairIndex,
     required bool wide,
     required bool paired,
     required TextStyle textStyle,
   }) {
-    final sourceParagraph = pairIndex < sourceChapter.paragraphs.length
-        ? sourceChapter.paragraphs[pairIndex]
-        : null;
-    final targetParagraph =
-        targetChapter != null && pairIndex < targetChapter.paragraphs.length
-        ? targetChapter.paragraphs[pairIndex]
-        : null;
-    final sourceWidget = _buildParagraphBody(
+    final sourceBody = _buildPairSide(
       context,
       book: widget.book,
-      paragraph: sourceParagraph,
+      paragraphs: pair.sourceParagraphs,
       fallbackText: pair.source ?? '（原文缺失）',
       textStyle: textStyle,
     );
     if (!paired) {
-      return sourceWidget;
+      return sourceBody;
     }
     final theme = Theme.of(context);
     final missingTarget = pair.target == null;
+    final unpaired = pair.unpaired;
     final targetStyle = missingTarget
         ? textStyle.copyWith(color: theme.colorScheme.onSurfaceVariant)
         : textStyle;
+    final badge = unpaired
+        ? Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              '未配对',
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: theme.colorScheme.error,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          )
+        : const SizedBox.shrink();
+    final sourceWidget = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [if (unpaired && pair.source == null) badge, sourceBody],
+    );
     final targetWidget = Container(
       padding: const EdgeInsets.only(left: 12),
       decoration: BoxDecoration(
         border: Border(
           left: BorderSide(
-            color: missingTarget
-                ? theme.colorScheme.outline
+            color: unpaired
+                ? theme.colorScheme.error
                 : theme.colorScheme.primary,
             width: 2,
           ),
         ),
       ),
-      child: _buildParagraphBody(
-        context,
-        book: widget.translationBook ?? widget.book,
-        paragraph: targetParagraph,
-        fallbackText: pair.target ?? '（译文缺失）',
-        textStyle: targetStyle,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (unpaired) badge,
+          _buildPairSide(
+            context,
+            book: widget.translationBook ?? widget.book,
+            paragraphs: pair.targetParagraphs,
+            fallbackText: pair.target ?? '（译文缺失）',
+            textStyle: targetStyle,
+          ),
+        ],
       ),
     );
     if (wide) {
@@ -489,6 +534,42 @@ class _ReaderPageState extends State<ReaderPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [sourceWidget, const SizedBox(height: 6), targetWidget],
+    );
+  }
+
+  Widget _buildPairSide(
+    BuildContext context, {
+    required Book book,
+    required List<Paragraph> paragraphs,
+    required String fallbackText,
+    required TextStyle textStyle,
+  }) {
+    if (paragraphs.isEmpty) {
+      return SelectableText(fallbackText, style: textStyle);
+    }
+    if (paragraphs.length == 1) {
+      return _buildParagraphBody(
+        context,
+        book: book,
+        paragraph: paragraphs.single,
+        fallbackText: paragraphs.single.text,
+        textStyle: textStyle,
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (var index = 0; index < paragraphs.length; index++) ...[
+          if (index > 0) const SizedBox(height: 6),
+          _buildParagraphBody(
+            context,
+            book: book,
+            paragraph: paragraphs[index],
+            fallbackText: paragraphs[index].text,
+            textStyle: textStyle,
+          ),
+        ],
+      ],
     );
   }
 
