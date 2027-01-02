@@ -1,0 +1,201 @@
+name: Build / 四端构建
+
+# 文档阶段不会触发；首次 Flutter 工程创建后自动生效。
+# iOS 这里只验证无签名编译；TestFlight / App Store 签名流程见 docs/03-构建与发布路线.md。
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'lib/**'
+      - 'assets/**'
+      - 'android/**'
+      - 'ios/**'
+      - 'windows/**'
+      - 'linux/**'
+      - 'pubspec.yaml'
+      - 'pubspec.lock'
+      - '.github/workflows/build.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'lib/**'
+      - 'assets/**'
+      - 'android/**'
+      - 'ios/**'
+      - 'windows/**'
+      - 'linux/**'
+      - 'pubspec.yaml'
+      - 'pubspec.lock'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 检查 Flutter 工程是否就绪
+        id: check
+        run: |
+          if [ -f pubspec.yaml ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$(find lib -type f -name '*.dart' -print -quit 2>/dev/null)" ]; then
+            echo "::error::发现 lib/ 下的 Dart 代码但缺 pubspec.yaml；请先补齐 Flutter 工程骨架，再重新运行。"
+            exit 1
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::pubspec.yaml 尚未创建，本次跳过构建。"
+          fi
+
+  android-debug:
+    needs: preflight
+    if: needs.preflight.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 安装 Flutter（stable）
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: 拉取依赖
+        run: flutter pub get
+
+      - name: 构建 Android 调试 APK
+        run: flutter build apk --debug
+
+      - name: 上传 APK（仅测试，不是商店签名包）
+        uses: actions/upload-artifact@v4
+        with:
+          name: yueyu-android-debug-${{ github.run_number }}
+          path: build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  linux-release:
+    needs: preflight
+    if: needs.preflight.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Linux 桌面构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+
+      - name: 安装 Flutter（stable）
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: 拉取依赖
+        run: flutter pub get
+
+      - name: 构建 Linux 发布版
+        run: |
+          flutter config --enable-linux-desktop
+          flutter build linux --release
+
+      - name: 打成 tar.gz
+        run: |
+          mkdir -p dist
+          tar -C build/linux/x64/release -czf dist/yueyu-linux-x64.tar.gz bundle
+
+      - name: 上传 Linux 包
+        uses: actions/upload-artifact@v4
+        with:
+          name: yueyu-linux-x64-${{ github.run_number }}
+          path: dist/yueyu-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-release:
+    needs: preflight
+    if: needs.preflight.outputs.ready == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Flutter（stable）
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: 拉取依赖
+        run: flutter pub get
+
+      - name: 构建 Windows 发布版
+        run: |
+          flutter config --enable-windows-desktop
+          flutter build windows --release
+
+      - name: 打成 zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath dist/yueyu-windows-x64.zip -Force
+
+      - name: 上传 Windows 包
+        uses: actions/upload-artifact@v4
+        with:
+          name: yueyu-windows-x64-${{ github.run_number }}
+          path: dist/yueyu-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  ios-unsigned:
+    needs: preflight
+    if: needs.preflight.outputs.ready == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Flutter（stable）
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: 拉取依赖
+        run: flutter pub get
+
+      - name: 无签名编译 iOS（验证可编译）
+        run: flutter build ios --release --no-codesign
+
+      - name: 打成未签名压缩包
+        run: |
+          mkdir -p dist
+          ditto -c -k --keepParent build/ios/iphoneos/Runner.app dist/yueyu-ios-unsigned.zip
+
+      - name: 上传 iOS 未签名包（不可直接安装）
+        uses: actions/upload-artifact@v4
+        with:
+          name: yueyu-ios-unsigned-${{ github.run_number }}
+          path: dist/yueyu-ios-unsigned.zip
+          if-no-files-found: error
+          retention-days: 14
