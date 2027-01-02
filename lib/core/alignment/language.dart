@@ -167,6 +167,7 @@ Chapter _qualifyChapter(Chapter chapter, int chapterIndex) {
           text: chapter.paragraphs[paragraphIndex].text,
           language: chapter.paragraphs[paragraphIndex].language,
           index: chapter.paragraphs[paragraphIndex].index ?? paragraphIndex,
+          image: chapter.paragraphs[paragraphIndex].image,
         ),
     ],
   );

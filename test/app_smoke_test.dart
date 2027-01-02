@@ -165,9 +165,6 @@ A second group arrived after lunch at 14:00.
       ),
       findsOneWidget,
     );
-    expect(
-      paragraph('第二组在14:00午饭后到达。', skipOffstage: false),
-      findsOneWidget,
-    );
+    expect(paragraph('第二组在14:00午饭后到达。', skipOffstage: false), findsOneWidget);
   });
 }

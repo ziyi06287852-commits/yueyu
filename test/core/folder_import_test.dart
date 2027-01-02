@@ -183,4 +183,65 @@ void main() {
     await root.create();
     expect(await scanLocalBookFiles(root), isEmpty);
   });
+
+  test('Android 缓存路径带时间戳时仍用原始文件名作为书名', () async {
+    final cachedTxt = File('${temp.path}/123456789_my-novel.txt');
+    await cachedTxt.writeAsString('缓存里的正文第一段');
+    final txtSummary = await FolderImportService(library: service)
+        .importScannedFiles(
+          files: [
+            ScannedBookFile(
+              displayName: 'my-novel.txt',
+              relativePath: 'my-novel.txt',
+              sizeBytes: await cachedTxt.length(),
+              localPath: cachedTxt.path,
+              androidUri: 'content://example/my-novel.txt',
+            ),
+          ],
+          confirmLargeFile: (_) async => true,
+          materialize: (file) async => file.localPath!,
+        );
+
+    expect(txtSummary.importedCount, 1);
+    expect(txtSummary.importedTitles, ['my-novel']);
+    expect((await service.listBooks()).single.title, 'my-novel');
+
+    final cachedEpub = File('${temp.path}/987654321_untitled-story.epub');
+    await cachedEpub.writeAsBytes(
+      buildCustomEpub(
+        title: null,
+        chapters: {
+          'ch1': '''
+<html xmlns="http://www.w3.org/1999/xhtml">
+<body>
+  <h1>Only Chapter</h1>
+  <p>Once upon a cache.</p>
+</body>
+</html>
+''',
+        },
+      ),
+    );
+    final epubSummary = await FolderImportService(library: service)
+        .importScannedFiles(
+          files: [
+            ScannedBookFile(
+              displayName: 'untitled-story.epub',
+              relativePath: 'untitled-story.epub',
+              sizeBytes: await cachedEpub.length(),
+              localPath: cachedEpub.path,
+              androidUri: 'content://example/untitled-story.epub',
+            ),
+          ],
+          confirmLargeFile: (_) async => true,
+          materialize: (file) async => file.localPath!,
+        );
+
+    expect(epubSummary.importedCount, 1);
+    expect(epubSummary.importedTitles, ['untitled-story']);
+    expect(
+      (await service.listBooks()).map((book) => book.title),
+      containsAll(['my-novel', 'untitled-story']),
+    );
+  });
 }

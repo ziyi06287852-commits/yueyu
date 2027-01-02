@@ -15,6 +15,8 @@ Uint8List buildCustomEpub({
   Map<String, List<int>> resources = const {},
   List<String>? spineIds,
   bool deflate = true,
+  String? title = 'Image Fixture',
+  String language = 'en',
 }) {
   final ids = spineIds ?? chapters.keys.toList();
   final manifest = StringBuffer();
@@ -37,8 +39,8 @@ Uint8List buildCustomEpub({
 <?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:title>Image Fixture</dc:title>
-    <dc:language>en</dc:language>
+    ${title == null || title.isEmpty ? '' : '<dc:title>$title</dc:title>'}
+    <dc:language>$language</dc:language>
   </metadata>
   <manifest>$manifest</manifest>
   <spine>$spine</spine>

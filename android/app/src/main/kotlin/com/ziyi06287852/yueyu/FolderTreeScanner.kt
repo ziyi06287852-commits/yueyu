@@ -26,7 +26,13 @@ object FolderTreeScanner {
             throw IllegalStateException("无法创建临时目录。")
         }
         val safeName = sanitizeFileName(displayName)
-        val dest = File(dir, "${System.nanoTime()}_$safeName")
+        // 用独立子目录保证并发复制不互相覆盖，同时保留原始文件名，
+        // 避免导入后书名变成「时间戳_原名」。
+        val destDir = File(dir, System.nanoTime().toString())
+        if (!destDir.exists() && !destDir.mkdirs()) {
+            throw IllegalStateException("无法创建临时目录。")
+        }
+        val dest = File(destDir, safeName)
         context.contentResolver.openInputStream(documentUri).use { input ->
             if (input == null) {
                 throw IllegalStateException("无法读取这个文件。")
@@ -52,6 +58,14 @@ object FolderTreeScanner {
         }
         if (target.isFile) {
             target.delete()
+            val parent = target.parentFile
+            if (parent != null &&
+                parent != cacheRoot &&
+                parent.path.startsWith(cacheRoot.path + File.separator) &&
+                parent.list()?.isEmpty() == true
+            ) {
+                parent.delete()
+            }
         }
     }
 

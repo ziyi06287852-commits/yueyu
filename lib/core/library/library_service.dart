@@ -39,14 +39,17 @@ class LibraryService {
   Future<Book> importFile(
     String path, {
     String? title,
+    String? fileName,
     BookSourceType sourceType = BookSourceType.single,
   }) async {
     final file = File(path);
     final bytes = await file.readAsBytes();
-    final fileName = path.replaceAll('\\', '/').split('/').last;
+    final resolvedFileName = (fileName != null && fileName.trim().isNotEmpty)
+        ? fileName.trim()
+        : path.replaceAll('\\', '/').split('/').last;
     final document = BookParser.parseBytes(
       bytes,
-      fileName: fileName,
+      fileName: resolvedFileName,
       title: title,
     );
     if (document.isEmpty) {

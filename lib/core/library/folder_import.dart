@@ -241,7 +241,10 @@ class FolderImportService {
           continue;
         }
 
-        final importedBook = await library.importFile(localPath);
+        final importedBook = await library.importFile(
+          localPath,
+          fileName: file.displayName,
+        );
         seenHashes.add(hash);
         imported += 1;
         titles.add(importedBook.title);
