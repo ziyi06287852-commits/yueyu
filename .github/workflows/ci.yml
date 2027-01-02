@@ -1,0 +1,84 @@
+name: CI / 静态检查与测试
+
+# 当前尚无 Flutter 工程：只有工程相关文件变化时才触发，避免 docs-only 提交变红。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'lib/**'
+      - 'test/**'
+      - 'pubspec.yaml'
+      - 'pubspec.lock'
+      - 'analysis_options.yaml'
+      - '.github/workflows/ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'lib/**'
+      - 'test/**'
+      - 'pubspec.yaml'
+      - 'pubspec.lock'
+      - 'analysis_options.yaml'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 检查 Flutter 工程是否就绪
+        id: check
+        run: |
+          if [ -f pubspec.yaml ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$(find lib -type f -name '*.dart' -print -quit 2>/dev/null)" ]; then
+            echo "::error::发现 lib/ 下的 Dart 代码但缺 pubspec.yaml；请先补齐 Flutter 工程骨架，再重新运行。"
+            exit 1
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::pubspec.yaml 尚未创建，本次跳过 Flutter 检查。"
+          fi
+
+  verify:
+    needs: preflight
+    if: needs.preflight.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Flutter（stable）
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: 查看 Flutter 环境
+        run: flutter --version
+
+      - name: 拉取依赖
+        run: flutter pub get
+
+      - name: 检查格式、静态分析与单元测试
+        run: |
+          if [ -d lib ]; then
+            dart format --output=none --set-exit-if-changed lib
+          else
+            echo "lib/ 尚未创建，跳过格式检查"
+          fi
+          flutter analyze
+          if [ -d test ]; then
+            flutter test
+          else
+            echo "test/ 尚未创建，跳过 flutter test"
+          fi
