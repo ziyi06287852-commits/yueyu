@@ -1,3 +1,4 @@
+export 'alignment/alignment.dart';
 export 'library/library_service.dart';
 export 'models/book.dart';
 export 'models/document.dart';
