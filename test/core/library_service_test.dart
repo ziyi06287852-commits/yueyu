@@ -80,6 +80,57 @@ void main() {
     );
   });
 
+  test('导入 EPUB 时落盘图片，打开旧书可补提，删书时清理', () async {
+    final epubBytes = buildCustomEpub(
+      chapters: {
+        'ch1': '''
+<html xmlns="http://www.w3.org/1999/xhtml">
+<body>
+  <h1>有图</h1>
+  <p>Look:</p>
+  <p><img src="../images/pic.png" alt="dot"/></p>
+</body>
+</html>
+''',
+      },
+      resources: {'images/pic.png': kTestPngBytes},
+    );
+    final input = File('${temp.path}/illustrated.epub');
+    await input.writeAsBytes(epubBytes);
+    final book = await service.importFile(input.path);
+    final imageFile = File(
+      '${temp.path}/data/images/${book.id}/OEBPS/images/pic.png',
+    );
+    expect(await imageFile.exists(), isTrue);
+    expect(await imageFile.readAsBytes(), kTestPngBytes);
+
+    await imageFile.delete();
+    expect(await imageFile.exists(), isFalse);
+    final document = await service.loadDocument(book);
+    expect(
+      document.chapters.single.paragraphs.last.image?.href,
+      'OEBPS/images/pic.png',
+    );
+    expect(await imageFile.exists(), isTrue);
+    expect(
+      service
+          .localImageFile(book, document.chapters.single.paragraphs.last)!
+          .path,
+      imageFile.path,
+    );
+
+    await service.removeBook(book);
+    expect(await imageFile.exists(), isFalse);
+    expect(
+      await Directory('${temp.path}/data/images/${book.id}').exists(),
+      isFalse,
+    );
+    expect(
+      await File('${temp.path}/data/books/${book.id}.epub').exists(),
+      isFalse,
+    );
+  });
+
   test('导入空文件失败且不留半成品', () async {
     final input = File('${temp.path}/empty.txt');
     await input.writeAsString('');

@@ -8,9 +8,18 @@ import 'zip_reader.dart';
 /// 最小可用的 EPUB 2/3 正文解析器。
 ///
 /// 读取顺序遵循规范：`META-INF/container.xml` → OPF → 按 spine 顺序读取
-/// XHTML 章节。只提取文字与章节标题；版式、图片、DRM 加密内容不在本版范围。
+/// XHTML 章节。提取文字、章节标题与正文图片引用；DRM 加密内容不在本版范围。
 class EpubParser {
   const EpubParser._();
+
+  /// 单张图片解压后的上限，防止畸形 EPUB 撑爆内存。
+  static const int maxImageBytes = 8 * 1024 * 1024;
+
+  /// 一本书提取出的图片总大小上限。
+  static const int maxBookImageBytes = 64 * 1024 * 1024;
+
+  /// 一本书提取的图片数量上限。
+  static const int maxBookImages = 400;
 
   static final RegExp _attributePattern = RegExp(
     r'''([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')''',
@@ -104,6 +113,7 @@ class EpubParser {
         html,
         index: chapters.length,
         fallbackTitle: '第${chapters.length + 1}节',
+        chapterHref: item.href,
       );
       if (chapter.paragraphs.isNotEmpty) chapters.add(chapter);
     }
@@ -127,10 +137,67 @@ class EpubParser {
     );
   }
 
+  /// 按文档中的图片引用从 EPUB 压缩包提取字节。
+  ///
+  /// 缺失、损坏、加密或超过大小/数量上限的图片会被跳过，不会让整本书失败。
+  /// 返回的键是规范化后的压缩包路径，与 [ParagraphImage.href] 一致。
+  static Map<String, Uint8List> extractImages(
+    Uint8List bytes,
+    BookDocument document, {
+    int maxImageBytes = EpubParser.maxImageBytes,
+    int maxBookImageBytes = EpubParser.maxBookImageBytes,
+    int maxBookImages = EpubParser.maxBookImages,
+  }) {
+    final hrefs = <String>[];
+    final seen = <String>{};
+    for (final chapter in document.chapters) {
+      for (final paragraph in chapter.paragraphs) {
+        final href = paragraph.image?.href;
+        if (href == null || href.isEmpty || !seen.add(href)) continue;
+        hrefs.add(href);
+      }
+    }
+    if (hrefs.isEmpty) return const {};
+
+    late final ZipReader zip;
+    try {
+      zip = ZipReader(bytes);
+    } catch (_) {
+      return const {};
+    }
+
+    final images = <String, Uint8List>{};
+    var totalBytes = 0;
+    for (final href in hrefs) {
+      if (images.length >= maxBookImages) break;
+      final entryName = _findZipEntryName(zip, href);
+      if (entryName == null) continue;
+      final entry = zip.entry(entryName);
+      if (entry == null || entry.isDirectory) continue;
+      if (entry.uncompressedSize > maxImageBytes) continue;
+      if (totalBytes + entry.uncompressedSize > maxBookImageBytes) continue;
+
+      Uint8List? data;
+      try {
+        data = zip.read(entryName);
+      } catch (_) {
+        continue;
+      }
+      if (data == null || data.isEmpty || data.length > maxImageBytes) {
+        continue;
+      }
+      if (totalBytes + data.length > maxBookImageBytes) continue;
+      images[href] = data;
+      totalBytes += data.length;
+    }
+    return images;
+  }
+
   static Chapter _chapterFromHtml(
     String html, {
     required int index,
     required String fallbackTitle,
+    required String chapterHref,
   }) {
     var content = extractHtmlBody(html);
     content = content.replaceAll(
@@ -147,19 +214,60 @@ class EpubParser {
             : _cleanText(htmlTitle!));
 
     final paragraphs = <Paragraph>[];
-    for (final text in htmlToParagraphs(content)) {
+    for (final item in htmlToContentItems(content)) {
       // 章节标题通常已经显示在页首，不再重复占用一个正文段落。
-      if (paragraphs.isEmpty && text == chapterTitle) continue;
+      if (!item.isImage && paragraphs.isEmpty && item.text == chapterTitle) {
+        continue;
+      }
       paragraphs.add(
         Paragraph(
           id: 'p${paragraphs.length}',
-          text: text,
-          language: detectLanguage(text),
+          text: item.text,
+          language: item.isImage ? 'other' : detectLanguage(item.text),
           index: paragraphs.length,
+          image: item.isImage
+              ? ParagraphImage(
+                  href: _resolveImageHref(chapterHref, item.imageSrc),
+                  alt: _cleanAlt(item.imageAlt),
+                )
+              : null,
         ),
       );
     }
     return Chapter(id: 'c$index', title: chapterTitle, paragraphs: paragraphs);
+  }
+
+  static String? _cleanAlt(String? alt) {
+    if (alt == null) return null;
+    final cleaned = _cleanText(alt);
+    return cleaned.isEmpty ? null : cleaned;
+  }
+
+  static String? _resolveImageHref(String chapterHref, String? rawHref) {
+    if (rawHref == null) return null;
+    final trimmed = rawHref.trim();
+    if (trimmed.isEmpty) return null;
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('data:') ||
+        lower.startsWith('http:') ||
+        lower.startsWith('https:') ||
+        lower.startsWith('mailto:') ||
+        lower.startsWith('javascript:')) {
+      return null;
+    }
+    final resolved = _resolveArchivePath(chapterHref, trimmed);
+    return resolved.isEmpty ? null : resolved;
+  }
+
+  static String? _findZipEntryName(ZipReader zip, String href) {
+    if (zip.contains(href)) return href;
+    final encoded = href.split('/').map(Uri.encodeComponent).join('/');
+    if (encoded != href && zip.contains(encoded)) return encoded;
+    final lower = href.toLowerCase();
+    for (final entry in zip.entries) {
+      if (entry.name.toLowerCase() == lower) return entry.name;
+    }
+    return null;
   }
 
   static Map<String, String> _attributes(String tagBody) {

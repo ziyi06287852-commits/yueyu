@@ -2,6 +2,66 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+/// 1×1 像素的合法 PNG，仅用于测试图片提取与渲染。
+final Uint8List kTestPngBytes = Uint8List.fromList(
+  base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  ),
+);
+
+/// 按给定章节与资源组装一本最小 EPUB，供图片解析测试使用。
+Uint8List buildCustomEpub({
+  required Map<String, String> chapters,
+  Map<String, List<int>> resources = const {},
+  List<String>? spineIds,
+  bool deflate = true,
+}) {
+  final ids = spineIds ?? chapters.keys.toList();
+  final manifest = StringBuffer();
+  for (final id in chapters.keys) {
+    manifest.write(
+      '<item id="$id" href="text/$id.xhtml" media-type="application/xhtml+xml"/>',
+    );
+  }
+  for (final name in resources.keys) {
+    manifest.write(
+      '<item id="res_${name.hashCode.abs()}" href="$name" media-type="image/png"/>',
+    );
+  }
+  final spine = StringBuffer();
+  for (final id in ids) {
+    spine.write('<itemref idref="$id"/>');
+  }
+  final opf =
+      '''
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Image Fixture</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>$manifest</manifest>
+  <spine>$spine</spine>
+</package>
+''';
+  final files = <String, List<int>>{
+    'mimetype': utf8.encode('application/epub+zip'),
+    'META-INF/container.xml': utf8.encode('''
+<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+'''),
+    'OEBPS/content.opf': utf8.encode(opf),
+    for (final entry in chapters.entries)
+      'OEBPS/text/${entry.key}.xhtml': utf8.encode(entry.value),
+    for (final entry in resources.entries) 'OEBPS/${entry.key}': entry.value,
+  };
+  return buildZip(files, deflate: deflate);
+}
+
 /// 测试用的最小 EPUB 生成器。所有内容都是自写的占位文本，不涉及版权书籍。
 Uint8List buildTestEpub({
   bool drm = false,

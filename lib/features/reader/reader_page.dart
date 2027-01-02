@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 // ignore_for_file: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -361,6 +362,9 @@ class _ReaderPageState extends State<ReaderPage> {
                     child: _buildPair(
                       context,
                       pair,
+                      sourceChapter: sourceChapter,
+                      targetChapter: targetChapter,
+                      pairIndex: index - 1,
                       wide: wide,
                       paired: paired,
                       textStyle: textStyle,
@@ -423,14 +427,29 @@ class _ReaderPageState extends State<ReaderPage> {
   Widget _buildPair(
     BuildContext context,
     PairedParagraph pair, {
+    required Chapter sourceChapter,
+    required Chapter? targetChapter,
+    required int pairIndex,
     required bool wide,
     required bool paired,
     required TextStyle textStyle,
   }) {
-    final sourceText = pair.source ?? '（原文缺失）';
-    final targetText = pair.target ?? '（译文缺失）';
+    final sourceParagraph = pairIndex < sourceChapter.paragraphs.length
+        ? sourceChapter.paragraphs[pairIndex]
+        : null;
+    final targetParagraph =
+        targetChapter != null && pairIndex < targetChapter.paragraphs.length
+        ? targetChapter.paragraphs[pairIndex]
+        : null;
+    final sourceWidget = _buildParagraphBody(
+      context,
+      book: widget.book,
+      paragraph: sourceParagraph,
+      fallbackText: pair.source ?? '（原文缺失）',
+      textStyle: textStyle,
+    );
     if (!paired) {
-      return SelectableText(sourceText, style: textStyle);
+      return sourceWidget;
     }
     final theme = Theme.of(context);
     final missingTarget = pair.target == null;
@@ -449,13 +468,19 @@ class _ReaderPageState extends State<ReaderPage> {
           ),
         ),
       ),
-      child: SelectableText(targetText, style: targetStyle),
+      child: _buildParagraphBody(
+        context,
+        book: widget.translationBook ?? widget.book,
+        paragraph: targetParagraph,
+        fallbackText: pair.target ?? '（译文缺失）',
+        textStyle: targetStyle,
+      ),
     );
     if (wide) {
       return Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(child: SelectableText(sourceText, style: textStyle)),
+          Expanded(child: sourceWidget),
           const SizedBox(width: 20),
           Expanded(child: targetWidget),
         ],
@@ -463,12 +488,24 @@ class _ReaderPageState extends State<ReaderPage> {
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SelectableText(sourceText, style: textStyle),
-        const SizedBox(height: 6),
-        targetWidget,
-      ],
+      children: [sourceWidget, const SizedBox(height: 6), targetWidget],
     );
+  }
+
+  Widget _buildParagraphBody(
+    BuildContext context, {
+    required Book book,
+    required Paragraph? paragraph,
+    required String fallbackText,
+    required TextStyle textStyle,
+  }) {
+    if (paragraph != null && paragraph.isImage) {
+      return _ReaderImage(
+        file: widget.service.localImageFile(book, paragraph),
+        alt: paragraph.image?.alt,
+      );
+    }
+    return SelectableText(fallbackText, style: textStyle);
   }
 
   Widget _buildBottomBar(BuildContext context, int chapterCount) {
@@ -508,6 +545,79 @@ class _ReaderPageState extends State<ReaderPage> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _ReaderImage extends StatelessWidget {
+  const _ReaderImage({required this.file, this.alt});
+
+  final File? file;
+  final String? alt;
+
+  @override
+  Widget build(BuildContext context) {
+    final imageFile = file;
+    if (imageFile == null) {
+      return _ImagePlaceholder(alt: alt);
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 480),
+          child: Image.file(
+            imageFile,
+            fit: BoxFit.contain,
+            width: double.infinity,
+            alignment: Alignment.center,
+            errorBuilder: (context, error, stackTrace) {
+              return _ImagePlaceholder(alt: alt);
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ImagePlaceholder extends StatelessWidget {
+  const _ImagePlaceholder({this.alt});
+
+  final String? alt;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final label = (alt == null || alt!.trim().isEmpty)
+        ? '图片无法显示'
+        : '图片无法显示（${alt!.trim()}）';
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: theme.colorScheme.outlineVariant),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.broken_image_outlined,
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              label,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

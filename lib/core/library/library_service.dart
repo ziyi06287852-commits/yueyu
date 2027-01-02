@@ -1,9 +1,11 @@
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import '../models/book.dart';
 import '../models/document.dart';
 import '../parsers/book_parser.dart';
+import '../parsers/epub_parser.dart';
 import '../parsers/parse_exception.dart';
 import '../storage/library_store.dart';
 import '../utils/sha256.dart';
@@ -76,7 +78,11 @@ class LibraryService {
       await store.upsertBook(book);
     } catch (_) {
       await store.deleteContent(relativePath);
+      await store.deleteBookImages(id);
       rethrow;
+    }
+    if (document.sourceFormat == SourceFormat.epub) {
+      await _storeEpubImages(book, bytes, document);
     }
     return book;
   }
@@ -90,16 +96,78 @@ class LibraryService {
   }
 
   /// 从应用数据目录读取并解析一本书。
+  ///
+  /// EPUB 会在本地图片缺失时从已保存的原书补提取，兼容升级前导入的旧书。
   Future<BookDocument> loadDocument(Book book) async {
     final bytes = await store.readContent(book.contentFile);
     final fileName = book.contentFile.replaceAll('\\', '/').split('/').last;
-    return BookParser.parseBytes(bytes, fileName: fileName, title: book.title);
+    final document = BookParser.parseBytes(
+      bytes,
+      fileName: fileName,
+      title: book.title,
+    );
+    if (book.format == SourceFormat.epub) {
+      await _ensureEpubImages(book, bytes, document);
+    }
+    return document;
+  }
+
+  /// 阅读页用来定位已经落盘的 EPUB 图片；路径非法或尚未提取时返回 null。
+  File? localImageFile(Book book, Paragraph paragraph) {
+    final href = paragraph.image?.href;
+    if (href == null || href.isEmpty) return null;
+    return store.bookImageFile(book.id, href);
   }
 
   Future<void> removeBook(Book book) async {
     await store.deleteBook(book.id);
     await store.deleteProgress(book.id);
     await store.deleteContent(book.contentFile);
+    await store.deleteBookImages(book.id);
+  }
+
+  Future<void> _storeEpubImages(
+    Book book,
+    Uint8List bytes,
+    BookDocument document,
+  ) async {
+    Map<String, Uint8List> images;
+    try {
+      images = EpubParser.extractImages(bytes, document);
+    } catch (_) {
+      return;
+    }
+    for (final entry in images.entries) {
+      try {
+        await store.saveBookImage(book.id, entry.key, entry.value);
+      } catch (_) {
+        // 单张图片落盘失败不影响导入；打开时还会再尝试补提。
+      }
+    }
+  }
+
+  Future<void> _ensureEpubImages(
+    Book book,
+    Uint8List bytes,
+    BookDocument document,
+  ) async {
+    final missing = <String>[];
+    for (final chapter in document.chapters) {
+      for (final paragraph in chapter.paragraphs) {
+        final href = paragraph.image?.href;
+        if (href == null || href.isEmpty) continue;
+        try {
+          if (!await store.bookImageExists(book.id, href) &&
+              !missing.contains(href)) {
+            missing.add(href);
+          }
+        } catch (_) {
+          // 非法路径直接跳过，阅读页显示占位。
+        }
+      }
+    }
+    if (missing.isEmpty) return;
+    await _storeEpubImages(book, bytes, document);
   }
 
   /// 更新最近打开时间，供书架排序。
