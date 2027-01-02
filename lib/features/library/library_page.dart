@@ -1,18 +1,28 @@
+import 'dart:io';
+
 import 'package:file_selector/file_selector.dart';
 // ignore_for_file: deprecated_member_use
 import 'package:flutter/material.dart';
 
 import '../../app/error_text.dart';
 import '../../core/core.dart';
+import '../../core/library/folder_import.dart';
 import '../reader/reader_page.dart';
 import '../settings/settings_sheet.dart';
+import 'folder_picker.dart';
 
-/// 书架：导入 EPUB/TXT、打开阅读、选择另一本书做对照、删除。
+/// 书架：导入 EPUB/TXT、扫描文件夹、打开阅读、选择另一本书做对照、删除。
 class LibraryPage extends StatefulWidget {
-  const LibraryPage({super.key, required this.service, required this.store});
+  const LibraryPage({
+    super.key,
+    required this.service,
+    required this.store,
+    this.folderPicker,
+  });
 
   final LibraryService service;
   final LibraryStore store;
+  final FolderPicker? folderPicker;
 
   @override
   State<LibraryPage> createState() => _LibraryPageState();
@@ -24,6 +34,10 @@ class _LibraryPageState extends State<LibraryPage> {
   bool _loading = true;
   bool _importing = false;
   String? _loadError;
+  String _progressLabel = '导入中…';
+
+  FolderPicker get _folderPicker =>
+      widget.folderPicker ?? createDefaultFolderPicker();
 
   @override
   void initState() {
@@ -71,7 +85,22 @@ class _LibraryPageState extends State<LibraryPage> {
       return;
     }
     if (picked == null) return;
-    setState(() => _importing = true);
+    try {
+      final size = await File(picked.path).length();
+      if (size > kLargeBookBytes) {
+        final accepted = await _confirmLargeFile(
+          fileName: picked.name,
+          sizeBytes: size,
+        );
+        if (accepted != true) return;
+      }
+    } catch (_) {
+      // 读不到大小时仍尝试导入，失败时再给人话提示。
+    }
+    setState(() {
+      _importing = true;
+      _progressLabel = '导入中…';
+    });
     try {
       final book = await widget.service.importFile(picked.path);
       await _reload();
@@ -83,6 +112,101 @@ class _LibraryPageState extends State<LibraryPage> {
     } finally {
       if (mounted) setState(() => _importing = false);
     }
+  }
+
+  Future<void> _scanFolder() async {
+    if (_importing) return;
+    PickedBookFolder? folder;
+    try {
+      folder = await _folderPicker.pickFolder();
+    } catch (error) {
+      if (!mounted) return;
+      _showMessage(describeError(error, fallback: '打不开文件夹选择器，请稍后再试。'));
+      return;
+    }
+    if (folder == null) return;
+
+    setState(() {
+      _importing = true;
+      _progressLabel = '正在扫描文件夹…';
+    });
+
+    try {
+      final files = await _folderPicker.listBookFiles(folder);
+      if (!mounted) return;
+      if (files.isEmpty) {
+        _showMessage('这个文件夹里没有找到 TXT 或 EPUB。');
+        return;
+      }
+
+      setState(() => _progressLabel = '找到 ${files.length} 本，开始导入…');
+      final importer = FolderImportService(library: widget.service);
+      final summary = await importer.importScannedFiles(
+        files: files,
+        confirmLargeFile: (file) async {
+          if (!mounted) return false;
+          final accepted = await _confirmLargeFile(
+            fileName: file.displayName,
+            sizeBytes: file.sizeBytes,
+          );
+          return accepted == true;
+        },
+        materialize: _folderPicker.materialize,
+        release: _folderPicker.release,
+        onProgress: (progress) {
+          if (!mounted) return;
+          setState(() => _progressLabel = progress.label);
+        },
+      );
+      await _reload();
+      if (!mounted) return;
+      await _showBatchSummary(summary);
+    } catch (error) {
+      if (!mounted) return;
+      _showMessage(describeError(error, fallback: '扫描文件夹失败，请稍后再试。'));
+    } finally {
+      if (mounted) setState(() => _importing = false);
+    }
+  }
+
+  Future<bool?> _confirmLargeFile({
+    required String fileName,
+    required int sizeBytes,
+  }) {
+    final sizeText = sizeBytes > 0 ? formatMegabytes(sizeBytes) : '较大';
+    return showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('这本书很大，导入可能较慢'),
+        content: Text('《$fileName》大约 $sizeText，超过 50 MB。要导入这本书吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('跳过'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('导入'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showBatchSummary(BatchImportSummary summary) {
+    return showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('扫描完成'),
+        content: SingleChildScrollView(child: Text(summary.toChineseSummary())),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _openReader(Book book, {Book? translationBook}) async {
@@ -204,6 +328,11 @@ class _LibraryPageState extends State<LibraryPage> {
         title: const Text('书架'),
         actions: [
           IconButton(
+            tooltip: '扫描文件夹',
+            icon: const Icon(Icons.folder_open_outlined),
+            onPressed: _importing ? null : _scanFolder,
+          ),
+          IconButton(
             tooltip: '阅读设置',
             icon: const Icon(Icons.text_fields),
             onPressed: () => showSettingsSheet(context),
@@ -245,15 +374,41 @@ class _LibraryPageState extends State<LibraryPage> {
       );
     }
     if (_books.isEmpty) {
-      return _EmptyLibrary(onImport: _importing ? null : _importBook);
+      return _EmptyLibrary(
+        onImport: _importing ? null : _importBook,
+        onScanFolder: _importing ? null : _scanFolder,
+        importing: _importing,
+        progressLabel: _progressLabel,
+      );
     }
-    return RefreshIndicator(
-      onRefresh: _reload,
-      child: ListView.builder(
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 96),
-        itemCount: _books.length,
-        itemBuilder: (context, index) => _buildBookTile(_books[index]),
-      ),
+    return Column(
+      children: [
+        if (_importing)
+          Material(
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(_progressLabel),
+                  const SizedBox(height: 8),
+                  const LinearProgressIndicator(),
+                ],
+              ),
+            ),
+          ),
+        Expanded(
+          child: RefreshIndicator(
+            onRefresh: _reload,
+            child: ListView.builder(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 96),
+              itemCount: _books.length,
+              itemBuilder: (context, index) => _buildBookTile(_books[index]),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -328,9 +483,17 @@ class _LibraryPageState extends State<LibraryPage> {
 }
 
 class _EmptyLibrary extends StatelessWidget {
-  const _EmptyLibrary({this.onImport});
+  const _EmptyLibrary({
+    this.onImport,
+    this.onScanFolder,
+    this.importing = false,
+    this.progressLabel = '导入中…',
+  });
 
   final VoidCallback? onImport;
+  final VoidCallback? onScanFolder;
+  final bool importing;
+  final String progressLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -350,7 +513,7 @@ class _EmptyLibrary extends StatelessWidget {
             Text('书架还是空的', style: theme.textTheme.titleLarge),
             const SizedBox(height: 8),
             Text(
-              '导入 EPUB 或 TXT，开始阅读。',
+              importing ? progressLabel : '导入 EPUB 或 TXT，开始阅读。',
               textAlign: TextAlign.center,
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
@@ -361,6 +524,12 @@ class _EmptyLibrary extends StatelessWidget {
               onPressed: onImport,
               icon: const Icon(Icons.add),
               label: const Text('导入书籍'),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: onScanFolder,
+              icon: const Icon(Icons.folder_open_outlined),
+              label: const Text('扫描文件夹'),
             ),
           ],
         ),
