@@ -174,6 +174,36 @@ void main() {
     );
   });
 
+  test('EPUB 图片按 bookId 存放并拦截目录穿越', () async {
+    await store.saveBookImage('id1', 'OEBPS/images/pic.png', [1, 2, 3]);
+    expect(
+      await File('${temp.path}/images/id1/OEBPS/images/pic.png').readAsBytes(),
+      [1, 2, 3],
+    );
+    expect(await store.bookImageExists('id1', 'OEBPS/images/pic.png'), isTrue);
+    expect(
+      store.bookImageFile('id1', 'OEBPS/images/pic.png')!.path,
+      endsWith('images/id1/OEBPS/images/pic.png'),
+    );
+
+    await expectLater(
+      store.saveBookImage('id1', '../escape.png', [1]),
+      throwsA(isA<StorageException>()),
+    );
+    await expectLater(
+      store.saveBookImage('../id1', 'OEBPS/pic.png', [1]),
+      throwsA(isA<StorageException>()),
+    );
+    await expectLater(
+      store.saveBookImage('id1', '/tmp/escape.png', [1]),
+      throwsA(isA<StorageException>()),
+    );
+    expect(store.bookImageFile('id1', '../escape.png'), isNull);
+
+    await store.deleteBookImages('id1');
+    expect(await Directory('${temp.path}/images/id1').exists(), isFalse);
+  });
+
   test('损坏 JSON 与未知版本给用户可读错误', () async {
     await File('${temp.path}/library.json').writeAsString('{not json');
     await expectLater(store.loadBooks(), throwsA(isA<StorageException>()));

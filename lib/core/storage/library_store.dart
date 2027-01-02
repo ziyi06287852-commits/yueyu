@@ -26,6 +26,7 @@ class StorageException implements Exception {
 /// progress.json     每本书的阅读进度
 /// translations.json 翻译缓存
 /// books/            用户导入的原书文件
+/// images/<bookId>/  从 EPUB 提取出的正文图片
 /// ```
 /// 所有写操作先写临时文件再改名，避免写到一半时留下半个 JSON。
 /// 同一数据根目录的多个 [LibraryStore] 实例在同一个 isolate 内共享一把锁；
@@ -44,6 +45,8 @@ class LibraryStore {
   File get _translationsFile => File(_pathOf('translations.json'));
 
   Directory get booksDirectory => Directory(_pathOf('books'));
+
+  Directory get imagesDirectory => Directory(_pathOf('images'));
 
   Future<List<Book>> loadBooks() => _locked(() async {
     return _readBooksUnlocked();
@@ -168,6 +171,90 @@ class LibraryStore {
     final file = _resolveRelative(relativePath);
     if (await file.exists()) await file.delete();
   });
+
+  /// 一本书的图片目录相对路径，例如 `images/id1`。
+  String bookImagesRelativeDir(String bookId) {
+    _assertSafeBookId(bookId);
+    return 'images/$bookId';
+  }
+
+  /// 某张 EPUB 图片在数据根目录下的相对路径。
+  String bookImageRelativePath(String bookId, String archivePath) {
+    final normalized = _normalizeArchiveRelativePath(archivePath);
+    return '${bookImagesRelativeDir(bookId)}/$normalized';
+  }
+
+  /// 解析本地图片文件；路径非法时返回 null，避免阅读页因坏引用崩溃。
+  File? bookImageFile(String bookId, String archivePath) {
+    try {
+      return _resolveRelative(bookImageRelativePath(bookId, archivePath));
+    } on StorageException {
+      return null;
+    }
+  }
+
+  Future<void> saveBookImage(
+    String bookId,
+    String archivePath,
+    List<int> bytes,
+  ) => _locked(() async {
+    final file = _resolveRelative(bookImageRelativePath(bookId, archivePath));
+    await file.parent.create(recursive: true);
+    await _atomicWriteBytes(file, bytes);
+  });
+
+  Future<bool> bookImageExists(String bookId, String archivePath) =>
+      _locked(() async {
+        try {
+          final file = _resolveRelative(
+            bookImageRelativePath(bookId, archivePath),
+          );
+          return await file.exists();
+        } on StorageException {
+          return false;
+        }
+      });
+
+  Future<void> deleteBookImages(String bookId) => _locked(() async {
+    final directory = Directory(_pathOf(bookImagesRelativeDir(bookId)));
+    if (await directory.exists()) {
+      await directory.delete(recursive: true);
+    }
+  });
+
+  void _assertSafeBookId(String bookId) {
+    final normalized = bookId.trim();
+    if (normalized.isEmpty ||
+        normalized != bookId ||
+        normalized.contains('/') ||
+        normalized.contains('\\') ||
+        normalized.contains('..') ||
+        normalized.startsWith('.')) {
+      throw StorageException('非法的书籍编号：$bookId');
+    }
+  }
+
+  String _normalizeArchiveRelativePath(String archivePath) {
+    final normalized = archivePath.replaceAll('\\', '/').trim();
+    if (normalized.isEmpty ||
+        normalized.startsWith('/') ||
+        RegExp(r'^[A-Za-z]:').hasMatch(normalized) ||
+        normalized.contains('\u0000')) {
+      throw StorageException('非法的图片路径：$archivePath');
+    }
+    final parts = <String>[];
+    for (final part in normalized.split('/')) {
+      if (part.isEmpty || part == '.') continue;
+      if (part == '..') {
+        throw StorageException('非法的图片路径：$archivePath');
+      }
+      parts.add(part);
+    }
+    if (parts.isEmpty) {
+      throw StorageException('非法的图片路径：$archivePath');
+    }
+    return parts.join('/');
+  }
 
   Future<List<Book>> _readBooksUnlocked() async {
     final data = await _readJson(_libraryFile);

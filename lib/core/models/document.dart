@@ -12,12 +12,33 @@ SourceFormat sourceFormatFromString(String value) {
   );
 }
 
+/// EPUB 正文中的一张图片。`text` 仍保持 `'[图片]'`，方便旧逻辑与测试兼容。
+class ParagraphImage {
+  const ParagraphImage({this.href, this.alt});
+
+  /// 规范化后的 EPUB 压缩包内路径；无法解析（外链、空 src 等）时为 null。
+  final String? href;
+
+  /// `alt` 替代文本；没有则为 null。
+  final String? alt;
+
+  Map<String, Object?> toJson() => {'href': href, 'alt': alt};
+
+  factory ParagraphImage.fromJson(Map<String, dynamic> json) {
+    return ParagraphImage(
+      href: json['href'] as String?,
+      alt: json['alt'] as String?,
+    );
+  }
+}
+
 class Paragraph {
   const Paragraph({
     required this.id,
     required this.text,
     this.language,
     this.index,
+    this.image,
   });
 
   final String id;
@@ -29,6 +50,11 @@ class Paragraph {
   /// 段落在章节内的下标；解析器会填写，手工构造时可以为 null。
   final int? index;
 
+  /// 非空表示这一段是图片占位，阅读页应按 [ParagraphImage.href] 显示图片。
+  final ParagraphImage? image;
+
+  bool get isImage => image != null;
+
   bool get isEmpty => text.trim().isEmpty;
 
   Map<String, Object?> toJson() => {
@@ -36,14 +62,19 @@ class Paragraph {
     'text': text,
     'language': language,
     'index': index,
+    if (image != null) 'image': image!.toJson(),
   };
 
   factory Paragraph.fromJson(Map<String, dynamic> json) {
+    final rawImage = json['image'];
     return Paragraph(
       id: json['id'] as String? ?? '',
       text: json['text'] as String? ?? '',
       language: json['language'] as String?,
       index: (json['index'] as num?)?.toInt(),
+      image: rawImage is Map
+          ? ParagraphImage.fromJson(Map<String, dynamic>.from(rawImage))
+          : null,
     );
   }
 }

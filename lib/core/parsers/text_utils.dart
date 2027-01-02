@@ -294,6 +294,145 @@ const Set<String> _htmlBlockTags = {
 
 const Set<String> _htmlSkippedElements = {'script', 'style', 'head', 'title'};
 
+/// XHTML 正文中的一块内容：普通段落，或一张按出现顺序保留的图片。
+class HtmlContentItem {
+  const HtmlContentItem.text(this.text)
+    : imageSrc = null,
+      imageAlt = null,
+      isImage = false;
+
+  const HtmlContentItem.image({this.imageSrc, this.imageAlt})
+    : text = '[图片]',
+      isImage = true;
+
+  final String text;
+  final String? imageSrc;
+  final String? imageAlt;
+  final bool isImage;
+}
+
+final RegExp _htmlAttributePattern = RegExp(
+  r'''([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))''',
+);
+
+/// 解析开始标签上的属性；属性名转小写，值会解码常见 HTML 实体。
+Map<String, String> parseHtmlAttributes(String tagSource) {
+  final attributes = <String, String>{};
+  for (final match in _htmlAttributePattern.allMatches(tagSource)) {
+    attributes[match.group(1)!.toLowerCase()] = decodeHtmlEntities(
+      match.group(2) ?? match.group(3) ?? match.group(4) ?? '',
+    );
+  }
+  return attributes;
+}
+
+bool _isImageTagName(String name) {
+  final local = name.contains(':') ? name.split(':').last : name;
+  return local == 'img' || local == 'image';
+}
+
+String? _imageSourceFromAttributes(String tagName, Map<String, String> attrs) {
+  final local = tagName.contains(':') ? tagName.split(':').last : tagName;
+  if (local == 'img') {
+    return attrs['src'] ?? attrs['href'] ?? attrs['xlink:href'];
+  }
+  return attrs['href'] ?? attrs['xlink:href'] ?? attrs['src'];
+}
+
+/// 把 XHTML 主体转成带图片位置的内容块。图片段落的 [HtmlContentItem.text]
+/// 固定为 `'[图片]'`，与 [htmlToParagraphs] 保持一致。
+List<HtmlContentItem> htmlToContentItems(String html) {
+  final items = <HtmlContentItem>[];
+  final output = StringBuffer();
+  var index = 0;
+
+  void flushText() {
+    final text = decodeHtmlEntities(output.toString());
+    output.clear();
+    for (final rawLine in text.split(RegExp(r'\r\n|\r|\n'))) {
+      final line = normalizeInlineWhitespace(rawLine);
+      if (line.isEmpty) continue;
+      for (final piece in splitLongParagraph(line)) {
+        items.add(HtmlContentItem.text(piece));
+      }
+    }
+  }
+
+  while (index < html.length) {
+    if (html.startsWith('<!--', index)) {
+      final end = html.indexOf('-->', index + 4);
+      output.write('\n');
+      index = end < 0 ? html.length : end + 3;
+      continue;
+    }
+    if (html.startsWith('<![CDATA[', index)) {
+      final end = html.indexOf(']]>', index + 9);
+      if (end < 0) {
+        output.write(html.substring(index + 9));
+        break;
+      }
+      output.write(html.substring(index + 9, end));
+      index = end + 3;
+      continue;
+    }
+    if (html.codeUnitAt(index) == 0x3C) {
+      final tag = _parseTag(html, index);
+      if (tag != null) {
+        if (!tag.closing &&
+            !tag.selfClosing &&
+            _htmlSkippedElements.contains(tag.name)) {
+          final closing = RegExp(
+            '</${RegExp.escape(tag.name)}\\s*>',
+            caseSensitive: false,
+          ).firstMatch(html.substring(tag.end));
+          output.write('\n');
+          index = closing == null ? html.length : tag.end + closing.end;
+          continue;
+        }
+        if (!tag.closing && _isImageTagName(tag.name)) {
+          flushText();
+          final attributes = parseHtmlAttributes(
+            html.substring(index, tag.end),
+          );
+          items.add(
+            HtmlContentItem.image(
+              imageSrc: _imageSourceFromAttributes(tag.name, attributes),
+              imageAlt: attributes['alt'],
+            ),
+          );
+          if (!tag.selfClosing) {
+            final closing = RegExp(
+              '</(?:[A-Za-z0-9_-]+:)?${RegExp.escape(tag.name.contains(':') ? tag.name.split(':').last : tag.name)}\\s*>',
+              caseSensitive: false,
+            ).firstMatch(html.substring(tag.end));
+            index = closing == null ? html.length : tag.end + closing.end;
+          } else {
+            index = tag.end;
+          }
+          continue;
+        }
+        if (!tag.closing) {
+          if (tag.name == 'br' || _htmlBlockTags.contains(tag.name)) {
+            output.write('\n');
+          }
+        } else if (tag.name == 'br' || _htmlBlockTags.contains(tag.name)) {
+          output.write('\n');
+        }
+        index = tag.end;
+        continue;
+      }
+      if (html.startsWith('<!', index) || html.startsWith('<?', index)) {
+        index = _skipDeclaration(html, index + 1);
+        continue;
+      }
+    }
+    output.writeCharCode(html.codeUnitAt(index));
+    index++;
+  }
+  flushText();
+  return items;
+}
+
 /// 把 XHTML 主体转成段落文本。标签扫描会跳过引号里的 `>`，属性值不会漏进正文。
 List<String> htmlToParagraphs(String html) {
   final output = StringBuffer();
