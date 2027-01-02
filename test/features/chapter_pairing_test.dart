@@ -14,7 +14,7 @@ Chapter _chapter(String id, String title, List<String> texts) {
 }
 
 void main() {
-  group('pairChapterParagraphs（align-v1）', () {
+  group('pairChapterParagraphs（多对多对齐）', () {
     test('证据足够时按内容配对，而不是只按顺序硬配', () {
       final pairs = pairChapterParagraphs(
         _chapter('c1', 'Chapter 1: The Harbor', [

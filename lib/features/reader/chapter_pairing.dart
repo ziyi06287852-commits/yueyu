@@ -42,6 +42,17 @@ class BilingualReading {
   AlignmentResult? get result => outcome.result;
   String? get errorCode => outcome.failure?.code;
 
+  String get alignmentModeLabel {
+    final result = this.result;
+    if (result == null) return '本地多对多对齐';
+    if (result.similarityBackend == 'embedding' && !result.embeddingFallback) {
+      return '语义向量对齐';
+    }
+    return '本地多对多对齐';
+  }
+
+  String? get fallbackHint => result?.fallbackMessage;
+
   int unpairedCountForSourceChapter(int chapterIndex) {
     return pairsForSourceChapter(chapterIndex)
         .where((pair) => pair.unpaired)
@@ -174,10 +185,64 @@ class _AssignedBlock {
   final AlignmentBlock block;
 }
 
-/// 用 align-v1 对齐两本书。解析器按章复用段落 ID，这里先改写成全局唯一 ID。
+/// 用段落识别 + 两阶段多对多 DP 对齐两本书。解析器按章复用段落 ID，这里先改写成全局唯一 ID。
 BilingualReading alignBilingualDocuments({
   required BookDocument source,
   required BookDocument target,
+  String? sourceLanguageHint,
+  String? targetLanguageHint,
+  List<ManualLayout> manualLayouts = const [],
+}) {
+  return _readingFromOutcome(
+    source: source,
+    target: target,
+    sourceLanguageHint: sourceLanguageHint,
+    targetLanguageHint: targetLanguageHint,
+    outcomeBuilder: (request) => alignDocuments(request),
+    manualLayouts: manualLayouts,
+  );
+}
+
+Future<BilingualReading> alignBilingualDocumentsAsync({
+  required BookDocument source,
+  required BookDocument target,
+  String? sourceLanguageHint,
+  String? targetLanguageHint,
+  List<ManualLayout> manualLayouts = const [],
+  AlignmentRuntime runtime = const AlignmentRuntime(),
+}) async {
+  final qualifiedSource = qualifyDocumentIds(source);
+  final qualifiedTarget = qualifyDocumentIds(target);
+  final languages = resolveAlignmentLanguages(
+    source: qualifiedSource,
+    target: qualifiedTarget,
+    sourceLanguageHint: sourceLanguageHint,
+    targetLanguageHint: targetLanguageHint,
+  );
+  final outcome = await alignDocumentsAsync(
+    AlignmentRequest(
+      source: qualifiedSource,
+      target: qualifiedTarget,
+      sourceLanguage: languages.sourceLanguage,
+      targetLanguage: languages.targetLanguage,
+      manualLayouts: manualLayouts,
+    ),
+    runtime: runtime,
+  );
+  return BilingualReading(
+    source: qualifiedSource,
+    target: qualifiedTarget,
+    outcome: outcome,
+    sourceParagraphs: _paragraphMap(qualifiedSource),
+    targetParagraphs: _paragraphMap(qualifiedTarget),
+    sourceChapterByParagraph: _chapterMap(qualifiedSource),
+  );
+}
+
+BilingualReading _readingFromOutcome({
+  required BookDocument source,
+  required BookDocument target,
+  required AlignmentOutcome Function(AlignmentRequest request) outcomeBuilder,
   String? sourceLanguageHint,
   String? targetLanguageHint,
   List<ManualLayout> manualLayouts = const [],
@@ -190,7 +255,7 @@ BilingualReading alignBilingualDocuments({
     sourceLanguageHint: sourceLanguageHint,
     targetLanguageHint: targetLanguageHint,
   );
-  final outcome = alignDocuments(
+  final outcome = outcomeBuilder(
     AlignmentRequest(
       source: qualifiedSource,
       target: qualifiedTarget,
@@ -209,7 +274,7 @@ BilingualReading alignBilingualDocuments({
   );
 }
 
-/// 兼容旧调用：把两章当作单章书籍做 align-v1。
+/// 兼容旧调用：把两章当作单章书籍做多对多对齐。
 List<PairedParagraph> pairChapterParagraphs(Chapter source, Chapter? target) {
   if (target == null) {
     return [

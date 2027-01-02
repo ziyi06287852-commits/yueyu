@@ -1,8 +1,14 @@
 export 'aligner.dart';
+export 'embedding_cache.dart';
+export 'embedding_client.dart';
+export 'embedding_scorer.dart';
 export 'language.dart';
 export 'manual.dart';
 export 'match_dp.dart';
 export 'models.dart';
+export 'paragraph_recognizer.dart';
 export 'scoring.dart';
+export 'similarity.dart';
 export 'text_features.dart';
 export 'title_features.dart';
+export 'two_pass_dp.dart';

@@ -14,7 +14,7 @@ import 'chapter_pairing.dart';
 ///
 /// * 只有一本书时按单栏阅读；
 /// * 选了一本译文后进入对照：宽屏左右分栏、手机上下排列；
-/// * 双语对照由 align-v1 对齐；对不上的段落标成「未配对」，不按顺序硬配。
+/// * 双语对照由段落识别 + 两阶段多对多 DP 对齐；对不上的段落标成「未配对」。
 class ReaderPage extends StatefulWidget {
   const ReaderPage({
     super.key,
@@ -78,11 +78,21 @@ class _ReaderPageState extends State<ReaderPage> {
       final translationBook = widget.translationBook;
       if (translationBook != null) {
         translation = await widget.service.loadDocument(translationBook);
-        bilingual = alignBilingualDocuments(
+        if (!mounted) return;
+        final settings = AppSettingsScope.of(context);
+        bilingual = await alignBilingualDocumentsAsync(
           source: document,
           target: translation,
           sourceLanguageHint: document.language ?? widget.book.language,
           targetLanguageHint: translation.language ?? translationBook.language,
+          runtime: AlignmentRuntime(
+            embedding: settings.embeddingConfig(),
+            cache: EmbeddingCache(
+              Directory(
+                '${widget.store.rootDir.path}${Platform.pathSeparator}embedding_cache',
+              ),
+            ),
+          ),
         );
       }
       final progress = await widget.store.loadProgress(widget.book.id);
@@ -328,6 +338,8 @@ class _ReaderPageState extends State<ReaderPage> {
     final paired = widget.translationBook != null;
     final unpairedCount =
         bilingual?.unpairedCountForSourceChapter(_chapterIndex) ?? 0;
+    final alignmentLabel = bilingual?.alignmentModeLabel ?? '本地多对多对齐';
+    final fallbackHint = bilingual?.fallbackHint;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -355,8 +367,8 @@ class _ReaderPageState extends State<ReaderPage> {
                     Expanded(
                       child: Text(
                         unpairedCount > 0
-                            ? '译文（align-v1 对齐 · $unpairedCount 处未配对）'
-                            : '译文（align-v1 对齐）',
+                            ? '译文（$alignmentLabel · $unpairedCount 处未配对）'
+                            : '译文（$alignmentLabel）',
                         style: labelStyle,
                       ),
                     ),
@@ -370,9 +382,20 @@ class _ReaderPageState extends State<ReaderPage> {
                   alignment: Alignment.centerLeft,
                   child: Text(
                     unpairedCount > 0
-                        ? '对照：align-v1 对齐 · 本章有 $unpairedCount 处未配对'
-                        : '对照：align-v1 对齐',
+                        ? '对照：$alignmentLabel · 本章有 $unpairedCount 处未配对'
+                        : '对照：$alignmentLabel',
                     style: labelStyle,
+                  ),
+                ),
+              ),
+            if (paired && fallbackHint != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    fallbackHint,
+                    style: labelStyle?.copyWith(color: theme.colorScheme.error),
                   ),
                 ),
               ),
